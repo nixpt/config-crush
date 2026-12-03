@@ -1,0 +1,117 @@
+import config
+import schema { s_int, s_object, s_strict, s_string }
+import crush_test { suite_new, suite_test, suite_run, assert_eq, assert_true, assert_false }
+import crush_test { assert_contains }
+
+fn sample() {
+    let cfg = config.config_new()
+    config.config_layer(cfg, "defaults", {"port": 8080, "host": "127.0.0.1"})
+    config.config_toml(cfg, "app.toml", "[db]\nhost = \"db.internal\"\nport = 5432\n")
+    config.config_env(cfg, {"APP_PORT": "9000", "HOME": "/root"}, "APP_")
+    config.config_args(cfg, {"port": 7000})
+    return cfg
+}
+
+fn main() {
+    let s = suite_new("config.crush", "tests/test_config.crush")
+
+    suite_test(s, "layers apply in order and remember where a value came from", || {
+        let cfg = sample()
+        assert_eq(config.config_int(cfg, "port", 0), 7000, "args win")
+        assert_eq(config.config_source(cfg, "port"), "args", "source is args")
+        assert_eq(config.config_str(cfg, "host", ""), "127.0.0.1", "default survives")
+        assert_eq(config.config_source(cfg, "host"), "defaults", "source is defaults")
+        assert_eq(config.config_str(cfg, "db.host", ""), "db.internal", "toml table flattens")
+        assert_eq(config.config_int(cfg, "db.port", 0), 5432, "toml table int")
+        let names = config.config_layer_names(cfg)
+        assert_eq(names, ["defaults", "app.toml", "env", "args"], "layer order")
+    })
+
+    suite_test(s, "explain and trace show the whole stack for a key", || {
+        let cfg = sample()
+        let want = "port = 7000 (defaults: 8080 < env: 9000 < args: 7000)"
+        assert_eq(config.config_explain(cfg, "port"), want, "explain")
+        let trail = config.config_trace(cfg, "port")
+        assert_eq(len(trail), 3, "three layers set port")
+        assert_eq(trail[0]["layer"], "defaults", "oldest first")
+        assert_eq(trail[2]["value"], 7000, "newest value")
+        assert_eq(config.config_explain(cfg, "nope"), "nope = <unset>", "unset key")
+    })
+
+    suite_test(s, "arrays stay whole while tables flatten", || {
+        let cfg = config.config_new()
+        let r = config.config_toml(cfg, "app.toml", "[db]\nhost = \"h\"\nports = [1, 2]\n")
+        assert_true(r.ok, "parsed: " + r.error)
+        assert_eq(config.config_get(cfg, "db.ports", []), [1, 2], "array value")
+        assert_eq(config.config_keys(cfg), ["db.host", "db.ports"], "sorted dotted keys")
+    })
+
+    suite_test(s, "environment: prefix, lowercase, and __ nesting", || {
+        let cfg = config.config_new()
+        let environ = {"APP_PORT": "1", "APP_DB__HOST": "h", "APP_": "ignored", "HOME": "/root"}
+        config.config_env(cfg, environ, "APP_")
+        assert_eq(config.config_int(cfg, "port", 0), 1, "prefix stripped")
+        assert_eq(config.config_str(cfg, "db.host", ""), "h", "double underscore nests")
+        assert_false(config.config_has(cfg, "home"), "other variables ignored")
+        assert_eq(len(config.config_keys(cfg)), 2, "bare prefix is skipped")
+
+        let all = config.config_new()
+        config.config_env(all, {"HOME": "/root"}, "")
+        assert_eq(config.config_str(all, "home", ""), "/root", "empty prefix takes everything")
+    })
+
+    suite_test(s, "typed getters coerce strings and fall back", || {
+        let cfg = config.config_new()
+        let values = {"port": "9000", "debug": "yes", "quiet": "off", "bad": "12x", "n": 42}
+        config.config_layer(cfg, "env", values)
+        assert_eq(config.config_int(cfg, "port", -1), 9000, "int from string")
+        assert_true(config.config_bool(cfg, "debug", false), "yes is true")
+        assert_false(config.config_bool(cfg, "quiet", true), "off is false")
+        assert_eq(config.config_int(cfg, "bad", -1), -1, "bad int falls back")
+        assert_eq(config.config_bool(cfg, "bad", true), true, "bad bool falls back")
+        assert_eq(config.config_str(cfg, "n", ""), "42", "int reads as string")
+        assert_eq(config.config_int(cfg, "missing", 7), 7, "missing key falls back")
+    })
+
+    suite_test(s, "required settings name the key and the layer", || {
+        let cfg = sample()
+        let missing = config.config_require(cfg, "timeout")
+        assert_false(missing["ok"], "missing setting")
+        assert_contains(missing["error"], "missing setting: timeout", "names the key")
+        assert_contains(missing["error"], "defaults, app.toml, env, args", "names the layers")
+
+        let bad = config.config_new()
+        config.config_env(bad, {"APP_PORT": "12x"}, "APP_")
+        let got = config.config_require_int(bad, "port")
+        assert_false(got["ok"], "bad int")
+        assert_contains(got["error"], "port: not an int: 12x", "shows the value")
+        assert_contains(got["error"], "(from env)", "shows the source")
+    })
+
+    suite_test(s, "validation runs on the coerced configuration", || {
+        let cfg = config.config_new()
+        config.config_layer(cfg, "defaults", {"port": 8080})
+        config.config_env(cfg, {"APP_PORT": "9090"}, "APP_")
+        config.config_types(cfg, {"port": "int"})
+        let sc = s_strict(s_object({"port": s_int()}, ["port"]))
+        let good = config.config_validate(cfg, sc)
+        assert_true(good["ok"], "env string validates as int: " + good["text"])
+
+        let bad = config.config_new()
+        config.config_env(bad, {"APP_PORT": "12x"}, "APP_")
+        config.config_types(bad, {"port": "int"})
+        let res = config.config_validate(bad, sc)
+        assert_false(res["ok"], "bad value fails validation")
+        assert_contains(res["text"], "$.port", "path in the error text")
+    })
+
+    suite_test(s, "a TOML parse error comes back as an outcome", || {
+        let cfg = config.config_new()
+        let r = config.config_toml(cfg, "broken.toml", "not a key value pair\n")
+        assert_false(r.ok, "parse failed")
+        assert_contains(r["error"], "broken.toml: ", "names the layer")
+        assert_eq(len(config.config_keys(cfg)), 0, "nothing merged")
+    })
+
+    suite_run(s, "text", "")
+}

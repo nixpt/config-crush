@@ -1,0 +1,289 @@
+// config.crush — layered configuration: defaults, file, environment, arguments.
+//
+// Layers apply in the order you add them; a later layer wins, and every key
+// remembers which layer set it and what it was before. The library is
+// capability-free: the caller reads the file and the environment and hands the
+// text and maps in.
+//
+//   let cfg = config_new()
+//   config_layer(cfg, "defaults", {"port": 8080})
+//   config_toml(cfg, "app.toml", fs.read("app.toml"))
+//   config_env(cfg, env.all(), "APP_")
+//   config_args(cfg, {"port": 9000})
+//
+//   config_int(cfg, "port", 0)      // 9000
+//   config_source(cfg, "port")      // args
+//   config_explain(cfg, "port")     // port = 9000 (defaults: 8080 < env: 8080 < args: 9000)
+//
+// Keys are dotted paths: TOML tables flatten to "db.host", arrays stay whole.
+// Environment names map APP_PORT -> port and APP_DB__HOST -> db.host (a
+// doubled underscore nests, a single one stays in the name).
+
+import toml
+import schema
+
+fn map_has(m, key) {
+    for k in collections.keys(m) {
+        if k == key { return true }
+    }
+    return false
+}
+
+// Insertion sort; the layer values are small and this keeps output stable.
+fn sorted(values) {
+    let out = []
+    let i = 0
+    while i < len(values) {
+        out = out + [values[i]]
+        i = i + 1
+    }
+    let n = len(out)
+    let x = 1
+    while x < n {
+        let key = out[x]
+        let j = x - 1
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = key
+        x = x + 1
+    }
+    return out
+}
+
+fn flatten_into(out, prefix, values) {
+    for k in collections.keys(values) {
+        let key = k
+        if prefix != "" { key = prefix + "." + k }
+        let v = values[k]
+        if conv.type_of(v) == "map" && len(collections.keys(v)) > 0 {
+            flatten_into(out, key, v)
+        } else {
+            out[key] = v
+        }
+    }
+    return out
+}
+
+fn set_key(cfg, layer, key, value) {
+    cfg["data"][key] = value
+    cfg["origins"][key] = layer
+    let trail = cfg["history"]
+    if map_has(trail, key) == false { trail[key] = [] }
+    let older = trail[key]
+    trail[key] = older + [{"layer": layer, "value": value}]
+    return cfg
+}
+
+fn as_int(value) {
+    if conv.type_of(value) == "int" { return {"ok": true, "value": value} }
+    if conv.type_of(value) == "string" {
+        let text = str.trim(value)
+        let n = conv.to_int(text)
+        if conv.to_str(n) == text { return {"ok": true, "value": n} }
+    }
+    return {"ok": false, "value": 0}
+}
+
+fn as_bool(value) {
+    if conv.type_of(value) == "bool" { return {"ok": true, "value": value} }
+    if conv.type_of(value) == "string" {
+        let text = str.to_lower(str.trim(value))
+        if text == "true" || text == "1" || text == "yes" || text == "on" {
+            return {"ok": true, "value": true}
+        }
+        if text == "false" || text == "0" || text == "no" || text == "off" {
+            return {"ok": true, "value": false}
+        }
+    }
+    return {"ok": false, "value": false}
+}
+
+fn as_str(value) {
+    let t = conv.type_of(value)
+    if t == "string" { return {"ok": true, "value": value} }
+    if t == "int" || t == "bool" || t == "float" {
+        return {"ok": true, "value": conv.to_str(value)}
+    }
+    return {"ok": false, "value": ""}
+}
+
+// An empty configuration; add layers with the functions below.
+pub fn config_new() {
+    return {"layers": [], "data": {}, "origins": {}, "history": {}, "types": {}}
+}
+
+// Merge a map under the layer name `name`. Nested maps flatten to dotted keys.
+pub fn config_layer(cfg, name, values) {
+    cfg["layers"] = cfg["layers"] + [name]
+    let flat = flatten_into({}, "", values)
+    for key in sorted(collections.keys(flat)) {
+        set_key(cfg, name, key, flat[key])
+    }
+    return cfg
+}
+
+// Merge TOML text as a layer; the parse error is the return value, not a throw.
+pub fn config_toml(cfg, name, text) {
+    let parsed = toml.toml_parse(text)
+    if parsed.ok == false { return {"ok": false, "error": name + ": " + parsed.error} }
+    config_layer(cfg, name, parsed.value)
+    return {"ok": true, "error": ""}
+}
+
+// Take every variable with `prefix`, lowercased, with "__" nesting.
+pub fn config_env(cfg, environ, prefix) {
+    let flat = {}
+    for name in collections.keys(environ) {
+        if prefix != "" && str.starts_with(name, prefix) == false { continue }
+        let rest = name
+        if prefix != "" { rest = name[str.len(prefix):str.len(name)] }
+        if rest != "" {
+            flat[str.to_lower(str.replace(rest, "__", "."))] = environ[name]
+        }
+    }
+    return config_layer(cfg, "env", flat)
+}
+
+// Command line values (stack of flags) as the highest layer.
+pub fn config_args(cfg, values) {
+    return config_layer(cfg, "args", values)
+}
+
+// Declare types for keys whose value may arrive as a string (from env).
+pub fn config_types(cfg, types) {
+    let known = cfg["types"]
+    for key in collections.keys(types) {
+        known[key] = types[key]
+    }
+    return cfg
+}
+
+pub fn config_has(cfg, key) {
+    return map_has(cfg["data"], key)
+}
+
+// The raw value, or `fallback` when the key is unset.
+pub fn config_get(cfg, key, fallback) {
+    if config_has(cfg, key) == false { return fallback }
+    return cfg["data"][key]
+}
+
+// The value coerced to an Int; `fallback` when unset or not an Int.
+pub fn config_int(cfg, key, fallback) {
+    if config_has(cfg, key) == false { return fallback }
+    let c = as_int(cfg["data"][key])
+    if c["ok"] == false { return fallback }
+    return c["value"]
+}
+
+// The value coerced to a Bool; `fallback` when unset or not a Bool.
+pub fn config_bool(cfg, key, fallback) {
+    if config_has(cfg, key) == false { return fallback }
+    let c = as_bool(cfg["data"][key])
+    if c["ok"] == false { return fallback }
+    return c["value"]
+}
+
+// The value as a String; `fallback` when unset or a map/array.
+pub fn config_str(cfg, key, fallback) {
+    if config_has(cfg, key) == false { return fallback }
+    let c = as_str(cfg["data"][key])
+    if c["ok"] == false { return fallback }
+    return c["value"]
+}
+
+// The value of `key`, with the type `config_types` declared applied.
+pub fn config_value(cfg, key) {
+    let raw = cfg["data"][key]
+    if map_has(cfg["types"], key) == false { return raw }
+    let t = cfg["types"][key]
+    if t == "int" {
+        let c = as_int(raw)
+        if c["ok"] { return c["value"] }
+    }
+    if t == "bool" {
+        let c = as_bool(raw)
+        if c["ok"] { return c["value"] }
+    }
+    if t == "str" {
+        let c = as_str(raw)
+        if c["ok"] { return c["value"] }
+    }
+    return raw
+}
+
+// Every key, sorted, with declared types applied.
+pub fn config_effective(cfg) {
+    let out = {}
+    for key in sorted(collections.keys(cfg["data"])) {
+        out[key] = config_value(cfg, key)
+    }
+    return out
+}
+
+// A required setting: `{ok, value, error}` instead of a null.
+pub fn config_require(cfg, key) {
+    if config_has(cfg, key) {
+        return {"ok": true, "value": cfg["data"][key], "error": ""}
+    }
+    let layers = str.join(cfg["layers"], ", ")
+    let error = "missing setting: " + key + " (layers: " + layers + ")"
+    return {"ok": false, "value": "", "error": error}
+}
+
+// A required Int, naming the layer that supplied a bad value.
+pub fn config_require_int(cfg, key) {
+    let got = config_require(cfg, key)
+    if got["ok"] == false { return got }
+    let c = as_int(got["value"])
+    if c["ok"] == false {
+        let bad = key + ": not an int: " + conv.to_str(got["value"])
+        return {"ok": false, "value": 0, "error": bad + " (from " + config_source(cfg, key) + ")"}
+    }
+    return {"ok": true, "value": c["value"], "error": ""}
+}
+
+// The layer that set `key`; "" when unset.
+pub fn config_source(cfg, key) {
+    if config_has(cfg, key) == false { return "" }
+    return cfg["origins"][key]
+}
+
+// Every layer that set `key`, oldest first, as {layer, value} records.
+pub fn config_trace(cfg, key) {
+    if map_has(cfg["history"], key) { return cfg["history"][key] }
+    return []
+}
+
+// "port = 9000 (defaults: 8080 < env: 8080 < args: 9000)", or "<unset>".
+pub fn config_explain(cfg, key) {
+    let trail = config_trace(cfg, key)
+    if len(trail) == 0 { return key + " = <unset>" }
+    let parts = []
+    let i = 0
+    while i < len(trail) {
+        parts = parts + [trail[i]["layer"] + ": " + conv.to_str(trail[i]["value"])]
+        i = i + 1
+    }
+    return key + " = " + conv.to_str(cfg["data"][key]) + " (" + str.join(parts, " < ") + ")"
+}
+
+// Keys in the merged configuration, sorted.
+pub fn config_keys(cfg) {
+    return sorted(collections.keys(cfg["data"]))
+}
+
+// Layer names in application order.
+pub fn config_layer_names(cfg) {
+    return cfg["layers"]
+}
+
+// Validate the effective configuration (declared types applied) against a
+// schema-crush schema; `text` is the formatted error list on failure.
+pub fn config_validate(cfg, sc) {
+    let res = schema.schema_validate(sc, config_effective(cfg))
+    if res.ok { return {"ok": true, "errors": res.errors, "text": ""} }
+    return {"ok": false, "errors": res.errors, "text": schema.schema_format_errors(res)}
+}

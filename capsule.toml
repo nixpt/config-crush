@@ -1,0 +1,19 @@
+[capsule]
+name        = "config"
+version     = "0.1.0"
+description = "Pure-Crush layered configuration (zero capabilities): defaults, TOML file, environment, and argument layers with per-key provenance, typed getters, and schema validation."
+entry       = "src/config.crush"
+language    = "crush"
+category    = "library"
+
+[capabilities]
+required = []
+optional = []
+
+[[dependencies]]
+name = "toml"
+path = "../toml-crush"
+
+[[dependencies]]
+name = "schema"
+path = "../schema-crush"
