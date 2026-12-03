@@ -68,3 +68,8 @@ The tests need `toml.crush`, `schema.crush` and `crush_test.crush`:
 `run-tests.sh` looks in `../toml-crush` (`TOML_DIR=`), `../schema-crush`
 (`SCHEMA_DIR=`) and `../crush-test/src` (`CRUSH_TEST_DIR=`), and runs each
 `tests/test_*.crush` as a crush-test suite.
+
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE) at
+your option.
